@@ -148,7 +148,7 @@ int switchdev_if_init(const struct device *dev);
 extern const struct ethernet_driver_api switchdev_eth_api;
 
 #define Z_SWITCHDEV_PORT_BIT(node_id)                                                              \
-	COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports), (0), (BIT(DT_REG_ADDR(node_id))))
+	COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports), (0 |), (BIT(DT_REG_ADDR(node_id)) |))
 
 #define Z_SWITCHDEV_BRIDGE_MEMBER(node_id, prop, idx)                                              \
 	BIT(DT_REG_ADDR(DT_PHANDLE_BY_IDX(node_id, prop, idx)))
@@ -197,8 +197,7 @@ extern const struct ethernet_driver_api switchdev_eth_api;
 	static STRUCT_SECTION_ITERABLE(switchdev_ctx, switchdev_ctx_##inst) = {                    \
 		.dev = DEVICE_DT_INST_GET(inst),                                                   \
 		.lock = Z_MUTEX_INITIALIZER(switchdev_ctx_##inst.lock),                            \
-		.port_mask = (DT_INST_FOREACH_CHILD_STATUS_OKAY_SEP(inst, Z_SWITCHDEV_PORT_BIT,    \
-								    (|))),                         \
+		.port_mask = (DT_INST_FOREACH_CHILD_STATUS_OKAY(inst, Z_SWITCHDEV_PORT_BIT) 0),    \
 	};                                                                                         \
 	DT_INST_FOREACH_CHILD_STATUS_OKAY_VARGS(inst, Z_SWITCHDEV_CHILD_DEFINE,                    \
 						switchdev_ctx_##inst, if_prio, mtu)
