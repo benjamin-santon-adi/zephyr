@@ -28,7 +28,7 @@ static const uint8_t mac_broadcast[NET_ETH_ADDR_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 
 
 static inline const struct switchdev_driver_api *sw_api(const struct switchdev_ctx *ctx)
 {
-	return ctx->dev->api;
+	return ctx->api;
 }
 
 static struct switchdev_ctx *switchdev_ctx_get(const struct device *dev)
@@ -321,32 +321,45 @@ static inline const struct ethernet_driver_api *sw_eth(const struct switchdev_ct
 	return &sw_api(ctx)->eth;
 }
 
-int switchdev_iface_port(struct net_if *iface)
+static struct switchdev_if *ctx_if_get(struct switchdev_ctx *ctx, struct net_if *iface)
 {
-	const struct device *dev = net_if_get_device(iface);
-
-	if (dev->api != &switchdev_eth_api) {
-		return -ENODEV;
+	if (ctx == NULL) {
+		return NULL;
 	}
 
-	return ((const struct switchdev_if_config *)dev->config)->port;
+	for (int i = 0; i < ctx->if_count; i++) {
+		if (ctx->ifs[i].iface == iface) {
+			return &ctx->ifs[i];
+		}
+	}
+
+	return NULL;
+}
+
+/* The interface of a switchdev, NULL if iface is not one */
+static struct switchdev_if *iface_get(struct net_if *iface)
+{
+	return ctx_if_get(switchdev_ctx_get(net_if_get_device(iface)), iface);
+}
+
+int switchdev_iface_port(struct net_if *iface)
+{
+	struct switchdev_if *sw = iface_get(iface);
+
+	return sw != NULL ? sw->port : -ENODEV;
 }
 
 uint32_t switchdev_iface_portmap(struct net_if *iface)
 {
-	const struct device *dev = net_if_get_device(iface);
+	struct switchdev_if *sw = iface_get(iface);
 
-	if (dev->api != &switchdev_eth_api) {
-		return 0;
-	}
-
-	return ((const struct switchdev_if_config *)dev->config)->portmap;
+	return sw != NULL ? sw->portmap : 0U;
 }
 
 static int switchdev_if_send(const struct device *dev, struct net_pkt *pkt)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	const struct ethernet_driver_api *eth = sw_eth(cfg->ctx);
+	struct switchdev_ctx *ctx = switchdev_ctx_get(dev);
+	const struct ethernet_driver_api *eth = sw_eth(ctx);
 
 	if (eth->send == NULL) {
 		return -ENOTSUP;
@@ -355,18 +368,17 @@ static int switchdev_if_send(const struct device *dev, struct net_pkt *pkt)
 	/* The driver sends on the ports of net_pkt_iface(pkt), the frame is not forwarded in
 	 * software.
 	 */
-	return eth->send(cfg->ctx->dev, pkt);
+	return eth->send(dev, pkt);
 }
 
 static enum ethernet_hw_caps switchdev_if_get_capabilities(const struct device *dev,
 							   struct net_if *iface)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	const struct ethernet_driver_api *eth = sw_eth(cfg->ctx);
+	const struct ethernet_driver_api *eth = sw_eth(switchdev_ctx_get(dev));
 	enum ethernet_hw_caps caps = ETHERNET_HW_FILTERING | ETHERNET_HW_PORT_FORWARDING;
 
 	if (eth->get_capabilities != NULL) {
-		caps |= eth->get_capabilities(cfg->ctx->dev, iface);
+		caps |= eth->get_capabilities(dev, iface);
 	}
 
 	return caps;
@@ -394,11 +406,16 @@ static int switchdev_if_set_config(const struct device *dev, struct net_if *ifac
 				   enum ethernet_config_type type,
 				   const struct ethernet_config *config)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	struct switchdev_if_data *data = dev->data;
-	struct switchdev_ctx *ctx = cfg->ctx;
-	const struct ethernet_driver_api *eth = sw_eth(ctx);
+	struct switchdev_ctx *ctx = switchdev_ctx_get(dev);
+	struct switchdev_if *sw = ctx_if_get(ctx, iface);
+	const struct ethernet_driver_api *eth;
 	int ret;
+
+	if (sw == NULL) {
+		return -EINVAL;
+	}
+
+	eth = sw_eth(ctx);
 
 	switch (type) {
 	case ETHERNET_CONFIG_TYPE_MAC_ADDRESS:
@@ -407,12 +424,12 @@ static int switchdev_if_set_config(const struct device *dev, struct net_if *ifac
 		if (ret < 0) {
 			return ret;
 		}
-		route_del_internal(ctx, data->mac);
+		route_del_internal(ctx, sw->mac);
 
 		driver_set_mac(ctx, iface, config->mac_address.addr);
 
-		memcpy(data->mac, config->mac_address.addr, sizeof(data->mac));
-		return net_if_set_link_addr(iface, data->mac, sizeof(data->mac), NET_LINK_ETHERNET);
+		memcpy(sw->mac, config->mac_address.addr, sizeof(sw->mac));
+		return net_if_set_link_addr(iface, sw->mac, sizeof(sw->mac), NET_LINK_ETHERNET);
 
 	case ETHERNET_CONFIG_TYPE_FILTER:
 		/* Multicast group of the IP stack: forwarded to all ports, received by the host */
@@ -425,83 +442,101 @@ static int switchdev_if_set_config(const struct device *dev, struct net_if *ifac
 		return 0;
 
 	default:
-		return eth->set_config != NULL ? eth->set_config(ctx->dev, iface, type, config)
+		return eth->set_config != NULL ? eth->set_config(dev, iface, type, config)
 					       : -ENOTSUP;
 	}
 }
 
 static int switchdev_if_start(const struct device *dev, struct net_if *iface)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	const struct ethernet_driver_api *eth = sw_eth(cfg->ctx);
+	const struct ethernet_driver_api *eth = sw_eth(switchdev_ctx_get(dev));
 
-	return eth->start != NULL ? eth->start(cfg->ctx->dev, iface) : 0;
+	return eth->start != NULL ? eth->start(dev, iface) : 0;
 }
 
 static int switchdev_if_stop(const struct device *dev, struct net_if *iface)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	const struct ethernet_driver_api *eth = sw_eth(cfg->ctx);
+	const struct ethernet_driver_api *eth = sw_eth(switchdev_ctx_get(dev));
 
-	return eth->stop != NULL ? eth->stop(cfg->ctx->dev, iface) : 0;
+	return eth->stop != NULL ? eth->stop(dev, iface) : 0;
 }
 
 static int switchdev_if_get_config(const struct device *dev, struct net_if *iface,
 				   enum ethernet_config_type type, struct ethernet_config *config)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	const struct ethernet_driver_api *eth = sw_eth(cfg->ctx);
+	const struct ethernet_driver_api *eth = sw_eth(switchdev_ctx_get(dev));
 
-	return eth->get_config != NULL ? eth->get_config(cfg->ctx->dev, iface, type, config)
-				       : -ENOTSUP;
+	return eth->get_config != NULL ? eth->get_config(dev, iface, type, config) : -ENOTSUP;
 }
 
 static const struct device *switchdev_if_get_phy(const struct device *dev, struct net_if *iface)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	const struct ethernet_driver_api *eth = sw_eth(cfg->ctx);
+	const struct ethernet_driver_api *eth = sw_eth(switchdev_ctx_get(dev));
 
-	return eth->get_phy != NULL ? eth->get_phy(cfg->ctx->dev, iface) : NULL;
+	return eth->get_phy != NULL ? eth->get_phy(dev, iface) : NULL;
 }
 
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
 static struct net_stats_eth *switchdev_if_get_stats(const struct device *dev, struct net_if *iface)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	const struct ethernet_driver_api *eth = sw_eth(cfg->ctx);
+	const struct ethernet_driver_api *eth = sw_eth(switchdev_ctx_get(dev));
 
-	return eth->get_stats != NULL ? eth->get_stats(cfg->ctx->dev, iface) : NULL;
+	return eth->get_stats != NULL ? eth->get_stats(dev, iface) : NULL;
 }
 #endif
 
-/* The device may be initialized before or after its interface, depending on the priorities */
-static void if_mac_load(const struct switchdev_if_config *cfg, struct switchdev_if_data *data)
+/* The switchdev may be initialized before or after its interfaces, depending on the priorities */
+static void if_mac_load(struct switchdev_if *sw)
 {
-	if (data->mac_loaded) {
+	if (sw->mac_loaded) {
 		return;
 	}
 
-	if (net_eth_mac_load(&cfg->mcfg, data->mac) < 0) {
+	if (net_eth_mac_load(&sw->mcfg, sw->mac) < 0) {
 		/* Nothing configured: random locally administered unicast address */
-		sys_rand_get(data->mac, sizeof(data->mac));
-		data->mac[0] &= ~0x01;
-		data->mac[0] |= 0x02;
+		sys_rand_get(sw->mac, sizeof(sw->mac));
+		sw->mac[0] &= ~0x01;
+		sw->mac[0] |= 0x02;
 	}
 
-	data->mac_loaded = true;
+	sw->mac_loaded = true;
+}
+
+/* The host frames of the ports grouped by the bridge are received on the bridge interface, so IP
+ * is disabled on their interfaces. Called after each interface init, as the bridge and the ports
+ * can be initialized in any order, always before the interfaces are up.
+ */
+static void bridge_ports_disable_ip(struct switchdev_ctx *ctx)
+{
+	if (ctx->bridge_iface == NULL) {
+		return;
+	}
+
+	ARRAY_FOR_EACH(ctx->port_iface, port) {
+		struct net_if *iface = ctx->port_iface[port];
+
+		if (iface == NULL || (ctx->bridge_ports & BIT(port)) == 0U) {
+			continue;
+		}
+
+		net_if_flag_clear(iface, NET_IF_IPV4);
+		net_if_flag_clear(iface, NET_IF_IPV6);
+	}
 }
 
 static void switchdev_if_iface_init(struct net_if *iface)
 {
 	static unsigned int port_idx, bridge_idx;
-	const struct device *dev = net_if_get_device(iface);
-	const struct switchdev_if_config *cfg = dev->config;
-	struct switchdev_if_data *data = dev->data;
-	struct switchdev_ctx *ctx = cfg->ctx;
+	struct switchdev_ctx *ctx = switchdev_ctx_get(net_if_get_device(iface));
+	struct switchdev_if *sw = ctx_if_get(ctx, iface);
 	char name[INTERFACE_NAME_LEN];
 
+	if (sw == NULL) {
+		return;
+	}
+
 	if (IS_ENABLED(CONFIG_NET_INTERFACE_NAME)) {
-		if (cfg->port == SWITCHDEV_BRIDGE_PORT) {
+		if (sw->port == SWITCHDEV_BRIDGE_PORT) {
 			snprintk(name, sizeof(name), "swbr%u", bridge_idx++);
 		} else {
 			snprintk(name, sizeof(name), "swp%u", port_idx++);
@@ -509,72 +544,83 @@ static void switchdev_if_iface_init(struct net_if *iface)
 		net_if_set_name(iface, name);
 	}
 
-	if_mac_load(cfg, data);
-	net_if_set_link_addr(iface, data->mac, sizeof(data->mac), NET_LINK_ETHERNET);
+	if_mac_load(sw);
+	net_if_set_link_addr(iface, sw->mac, sizeof(sw->mac), NET_LINK_ETHERNET);
 
 	ethernet_init(iface);
 	/* The carrier follows the link of the port(s) */
 	net_if_carrier_off(iface);
 
-	if (cfg->port != SWITCHDEV_BRIDGE_PORT && cfg->port >= SWITCHDEV_PORT_MAX_COUNT) {
+	if (sw->port != SWITCHDEV_BRIDGE_PORT && sw->port >= SWITCHDEV_PORT_MAX_COUNT) {
 		return;
 	}
 
-	if (cfg->port == SWITCHDEV_BRIDGE_PORT) {
+	if (sw->port == SWITCHDEV_BRIDGE_PORT) {
 		ctx->bridge_iface = iface;
-		ctx->bridge_ports = cfg->portmap;
+		ctx->bridge_ports = sw->portmap;
 	} else {
-		ctx->port_iface[cfg->port] = iface;
+		ctx->port_iface[sw->port] = iface;
 	}
+
+	bridge_ports_disable_ip(ctx);
 
 	/* Ports that have a carrier already */
 	bridge_carrier_update(ctx);
 }
 
-int switchdev_if_init(const struct device *dev)
+/* Device init: the driver first, then the routes and the MAC addresses of the interfaces */
+int switchdev_init(const struct device *dev)
 {
-	const struct switchdev_if_config *cfg = dev->config;
-	struct switchdev_if_data *data = dev->data;
-	struct switchdev_ctx *ctx = cfg->ctx;
+	struct switchdev_ctx *ctx = switchdev_ctx_get(dev);
 	int ret;
 
-	if (!device_is_ready(ctx->dev)) {
-		LOG_ERR("%s: switchdev %s is not ready", dev->name, ctx->dev->name);
+	if (ctx == NULL) {
 		return -ENODEV;
 	}
 
-	if (cfg->port != SWITCHDEV_BRIDGE_PORT && cfg->port >= SWITCHDEV_PORT_MAX_COUNT) {
-		LOG_ERR("%s: port %d above CONFIG_NET_SWITCHDEV_PORT_MAX_COUNT", dev->name,
-			cfg->port);
-		return -EINVAL;
+	if (ctx->init != NULL) {
+		ret = ctx->init(dev);
+		if (ret < 0) {
+			return ret;
+		}
 	}
 
-	/* Forwarded to every port and received by the host, shared by all the interfaces */
+	/* Forwarded to every port and received by the host */
 	ret = route_add(ctx, mac_broadcast, ctx->port_mask, true, true);
 	if (ret < 0) {
 		return ret;
 	}
 
-	if_mac_load(cfg, data);
+	for (int i = 0; i < ctx->if_count; i++) {
+		struct switchdev_if *sw = &ctx->ifs[i];
 
-	/* The host receives the frames sent to the address of the interface */
-	ret = route_add(ctx, data->mac, 0, true, true);
-	if (ret < 0) {
-		return ret;
-	}
+		if (sw->port != SWITCHDEV_BRIDGE_PORT && sw->port >= SWITCHDEV_PORT_MAX_COUNT) {
+			LOG_ERR("%s: port %d above CONFIG_NET_SWITCHDEV_PORT_MAX_COUNT", dev->name,
+				sw->port);
+			return -EINVAL;
+		}
 
-	if (cfg->port == SWITCHDEV_BRIDGE_PORT) {
-		if (sw_api(ctx)->bridge_join != NULL) {
-			ret = sw_api(ctx)->bridge_join(ctx->dev, cfg->portmap);
+		if_mac_load(sw);
+
+		/* The host receives the frames sent to the address of the interface */
+		ret = route_add(ctx, sw->mac, 0, true, true);
+		if (ret < 0) {
+			return ret;
+		}
+
+		if (sw->port == SWITCHDEV_BRIDGE_PORT && sw_api(ctx)->bridge_join != NULL) {
+			ret = sw_api(ctx)->bridge_join(dev, sw->portmap);
 			if (ret < 0) {
 				return ret;
 			}
 		}
+
+		driver_set_mac(ctx, sw->iface, sw->mac);
+
+		LOG_INF("%s: %s ready", dev->name,
+			sw->port == SWITCHDEV_BRIDGE_PORT ? "bridge" : "port");
 	}
 
-	driver_set_mac(ctx, net_if_lookup_by_dev(dev), data->mac);
-
-	LOG_INF("%s: %s ready", dev->name, cfg->port == SWITCHDEV_BRIDGE_PORT ? "bridge" : "port");
 	return 0;
 }
 
@@ -596,38 +642,24 @@ DEVICE_API(ethernet, switchdev_eth_api) = {
 /* Start                                                                     */
 /* ------------------------------------------------------------------------- */
 
-static void if_up(struct net_if *iface)
-{
-	const struct device *dev;
-	const struct switchdev_if_config *cfg;
-
-	if (iface == NULL) {
-		return;
-	}
-
-	dev = net_if_get_device(iface);
-	cfg = dev->config;
-
-	if (!device_is_ready(dev)) {
-		return;
-	}
-
-	/* -EALREADY if the network stack already did it */
-	(void)net_if_up(iface);
-
-	if (cfg->set_default) {
-		net_if_set_default(iface);
-	}
-}
-
 /* Interfaces of devices initialized after the network stack are not started by it */
 static int switchdev_post_init(void)
 {
 	STRUCT_SECTION_FOREACH(switchdev_ctx, ctx) {
-		ARRAY_FOR_EACH(ctx->port_iface, port) {
-			if_up(ctx->port_iface[port]);
+		if (!device_is_ready(ctx->dev)) {
+			continue;
 		}
-		if_up(ctx->bridge_iface);
+
+		for (int i = 0; i < ctx->if_count; i++) {
+			struct switchdev_if *sw = &ctx->ifs[i];
+
+			/* -EALREADY if the network stack already did it */
+			(void)net_if_up(sw->iface);
+
+			if (sw->set_default) {
+				net_if_set_default(sw->iface);
+			}
+		}
 	}
 
 	return 0;

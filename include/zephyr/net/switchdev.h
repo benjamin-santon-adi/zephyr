@@ -116,34 +116,38 @@ struct switchdev_route_slot {
 	uint8_t mac[NET_ETH_ADDR_LEN];
 };
 
+/* A network interface of the switchdev: a port, or the bridge */
+struct switchdev_if {
+	struct net_if *iface;
+	struct net_eth_mac_config mcfg;
+	uint32_t portmap;    /* ports the interface sends on, bridge: the ports it groups */
+	int8_t port;         /* port index or SWITCHDEV_BRIDGE_PORT */
+	bool set_default;
+	bool mac_loaded;
+	uint8_t mac[NET_ETH_ADDR_LEN];
+};
+
 /* One per switchdev, in an iterable section so the shell and the API find it by device */
 struct switchdev_ctx {
-	/* The switchdev device, the one of the driver */
+	/* The switchdev device, the only one: the interfaces are all bound to it */
 	const struct device *dev;
+	/* Init function and API of the driver */
+	int (*init)(const struct device *dev);
+	const struct switchdev_driver_api *api;
 	/* Ports described in the devicetree */
 	uint32_t port_mask;
 	struct k_mutex lock;
 	struct switchdev_route_slot routes[CONFIG_NET_SWITCHDEV_MAX_ROUTES];
+	/* Interfaces of the ports and of the bridge, in the order of the devicetree */
+	struct switchdev_if ifs[SWITCHDEV_PORT_MAX_COUNT + 1];
+	uint8_t if_count;
 	struct net_if *port_iface[SWITCHDEV_PORT_MAX_COUNT];
 	struct net_if *bridge_iface;
 	/* Ports grouped by the bridge interface */
 	uint32_t bridge_ports;
 };
 
-struct switchdev_if_config {
-	struct switchdev_ctx *ctx;
-	struct net_eth_mac_config mcfg;
-	uint32_t portmap;    /* ports the interface sends on, bridge: the ports it groups */
-	int8_t port;         /* port index or SWITCHDEV_BRIDGE_PORT */
-	bool set_default;
-};
-
-struct switchdev_if_data {
-	uint8_t mac[NET_ETH_ADDR_LEN];
-	bool mac_loaded;
-};
-
-int switchdev_if_init(const struct device *dev);
+int switchdev_init(const struct device *dev);
 
 extern const struct ethernet_driver_api switchdev_eth_api;
 
@@ -153,26 +157,31 @@ extern const struct ethernet_driver_api switchdev_eth_api;
 #define Z_SWITCHDEV_BRIDGE_MEMBER(node_id, prop, idx)                                              \
 	BIT(DT_REG_ADDR(DT_PHANDLE_BY_IDX(node_id, prop, idx)))
 
-#define Z_SWITCHDEV_IF_DEFINE(node_id, _ctx, _prio, _mtu, _port, _portmap)                        \
-	static struct switchdev_if_data switchdev_if_data_##node_id;                               \
-	static const struct switchdev_if_config switchdev_if_config_##node_id = {                  \
-		.ctx = &(_ctx),                                                                    \
-		.mcfg = NET_ETH_MAC_DT_CONFIG_INIT(node_id),                                       \
-		.portmap = (_portmap),                                                             \
-		.port = (_port),                                                                   \
-		.set_default = DT_PROP_OR(node_id, set_default, false),                            \
-	};                                                                                         \
-	ETH_NET_DEVICE_DT_DEFINE(node_id, switchdev_if_init, NULL, &switchdev_if_data_##node_id,   \
-				 &switchdev_if_config_##node_id, _prio, &switchdev_eth_api, _mtu)
+/* The interfaces are sorted by this suffix in the interface list: the bridge is the first one,
+ * then the ports by their index (up to 9).
+ */
+#define Z_SWITCHDEV_SFX(node_id)                                                                   \
+	COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports), (br), (_CONCAT(p, DT_REG_ADDR(node_id))))
 
-#define Z_SWITCHDEV_CHILD_DEFINE(node_id, _ctx, _prio, _mtu)                                       \
-	COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports),                                              \
-		(Z_SWITCHDEV_IF_DEFINE(node_id, _ctx, _prio, _mtu, SWITCHDEV_BRIDGE_PORT,          \
-			(DT_FOREACH_PROP_ELEM_SEP(node_id, ports, Z_SWITCHDEV_BRIDGE_MEMBER, (|))));),   \
-		(BUILD_ASSERT(DT_REG_ADDR(node_id) < SWITCHDEV_PORT_MAX_COUNT,                     \
-			      "Port above CONFIG_NET_SWITCHDEV_PORT_MAX_COUNT");                   \
-		 Z_SWITCHDEV_IF_DEFINE(node_id, _ctx, _prio, _mtu, DT_REG_ADDR(node_id),           \
-				       BIT(DT_REG_ADDR(node_id)));))
+/* Network interface of a child, bound to the device of the switchdev */
+#define Z_SWITCHDEV_CHILD_DEFINE(node_id, _dev_id, _mtu)                                           \
+	COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports), (),                                          \
+		    (BUILD_ASSERT(DT_REG_ADDR(node_id) < SWITCHDEV_PORT_MAX_COUNT,                 \
+				  "Port above CONFIG_NET_SWITCHDEV_PORT_MAX_COUNT");))             \
+	Z_NET_DEVICE_IF_INIT_INSTANCE(_dev_id, Z_SWITCHDEV_SFX(node_id), ETHERNET_L2,              \
+				      NET_L2_GET_CTX_TYPE(ETHERNET_L2), _mtu)
+
+#define Z_SWITCHDEV_IF_ENTRY(node_id, _dev_id)                                                     \
+	{                                                                                          \
+		.iface = NET_IF_GET(_dev_id, Z_SWITCHDEV_SFX(node_id)),                            \
+		.mcfg = NET_ETH_MAC_DT_CONFIG_INIT(node_id),                                       \
+		.portmap = COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports),                           \
+			(DT_FOREACH_PROP_ELEM_SEP(node_id, ports, Z_SWITCHDEV_BRIDGE_MEMBER, (|))),\
+			(BIT(DT_REG_ADDR(node_id)))),                                              \
+		.port = COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports), (SWITCHDEV_BRIDGE_PORT),     \
+				    (DT_REG_ADDR(node_id))),                                       \
+		.set_default = DT_PROP_OR(node_id, set_default, false),                            \
+	},
 
 /** @endcond */
 
@@ -181,26 +190,35 @@ extern const struct ethernet_driver_api switchdev_eth_api;
  *
  * Defines the device of the devicetree node, as DEVICE_DT_INST_DEFINE() does, and creates from
  * the children of the node one network interface per port and, if a child has a @c ports
- * property, the bridge interface. The node must include @c switchdev.yaml.
+ * property, the bridge interface. All the interfaces are bound to this one device, whose
+ * @p init_fn is called by the switchdev init. The node must include @c switchdev.yaml.
+ * The bridge interface is the first one of the switchdev, then the ports by index (0 to 9).
  *
  * @param inst Driver instance number
  * @param init_fn Init function of the switchdev device
  * @param data Pointer to the data of the device
  * @param config Pointer to the config of the device
  * @param dev_prio Init priority of the switchdev device
- * @param api Pointer to the @ref switchdev_driver_api of the driver
- * @param if_prio Init priority of the interfaces, after @p dev_prio
+ * @param drv_api Pointer to the @ref switchdev_driver_api of the driver
  * @param mtu MTU of the interfaces
  */
-#define SWITCHDEV_DT_INST_DEFINE(inst, init_fn, data, config, dev_prio, api, if_prio, mtu)         \
-	DEVICE_DT_INST_DEFINE(inst, init_fn, NULL, data, config, POST_KERNEL, dev_prio, api);      \
+#define SWITCHDEV_DT_INST_DEFINE(inst, init_fn, data, config, dev_prio, drv_api, mtu)              \
+	BUILD_ASSERT(DT_INST_CHILD_NUM_STATUS_OKAY(inst) <= SWITCHDEV_PORT_MAX_COUNT + 1,          \
+		     "Too many ports in the switchdev");                                           \
+	DEVICE_DT_INST_DEFINE(inst, switchdev_init, NULL, data, config, POST_KERNEL, dev_prio,     \
+			      &switchdev_eth_api);                                                 \
+	DT_INST_FOREACH_CHILD_STATUS_OKAY_VARGS(inst, Z_SWITCHDEV_CHILD_DEFINE,                    \
+						Z_DEVICE_DT_DEV_ID(DT_DRV_INST(inst)), mtu)        \
 	static STRUCT_SECTION_ITERABLE(switchdev_ctx, switchdev_ctx_##inst) = {                    \
 		.dev = DEVICE_DT_INST_GET(inst),                                                   \
+		.init = init_fn,                                                                   \
+		.api = drv_api,                                                                    \
 		.lock = Z_MUTEX_INITIALIZER(switchdev_ctx_##inst.lock),                            \
 		.port_mask = (DT_INST_FOREACH_CHILD_STATUS_OKAY(inst, Z_SWITCHDEV_PORT_BIT) 0),    \
-	};                                                                                         \
-	DT_INST_FOREACH_CHILD_STATUS_OKAY_VARGS(inst, Z_SWITCHDEV_CHILD_DEFINE,                    \
-						switchdev_ctx_##inst, if_prio, mtu)
+		.ifs = {DT_INST_FOREACH_CHILD_STATUS_OKAY_VARGS(                                   \
+			inst, Z_SWITCHDEV_IF_ENTRY, Z_DEVICE_DT_DEV_ID(DT_DRV_INST(inst)))},       \
+		.if_count = DT_INST_CHILD_NUM_STATUS_OKAY(inst),                                   \
+	};
 
 /**
  * @name Application API
