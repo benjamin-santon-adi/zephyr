@@ -117,6 +117,10 @@ Libraries / Subsystems
 
 * Networking
 
+  * Added the :ref:`switchdev <switchdev_interface>` support, enabled with
+    :kconfig:option:`CONFIG_NET_SWITCHDEV`: a network interface per port of a switch that forwards
+    in hardware, a bridge interface grouping ports under one IP configuration without software
+    forwarding, and static routes on the destination MAC address.
   * :kconfig:option:`CONFIG_NET_DHCPV6_START_ON_RA` starts the DHCPv6 client
     automatically from the M and O flags of received Router Advertisements, in
     stateful mode with the M flag and in stateless mode (Information-request

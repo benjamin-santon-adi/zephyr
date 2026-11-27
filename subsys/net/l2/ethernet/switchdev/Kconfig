@@ -1,0 +1,51 @@
+# Switchdev configuration options
+
+# Copyright (c) 2026 Analog Devices, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+menuconfig NET_SWITCHDEV
+	bool "Switchdev support"
+	select NET_L2_ETHERNET_MGMT
+	help
+	  Enable the support of Ethernet switches controlled by the host: one
+	  network interface per port, a bridge interface grouping ports under one
+	  IP configuration, and static routes on the destination MAC address. The
+	  frames are always forwarded between the ports by the switch hardware.
+
+if NET_SWITCHDEV
+
+config NET_SWITCHDEV_PORT_MAX_COUNT
+	int "Maximum number of ports of a switchdev"
+	default 8
+	range 1 32
+
+config NET_SWITCHDEV_MAX_ROUTES
+	int "Maximum number of static routes per switchdev"
+	default 32
+	range 4 255
+	help
+	  Includes the routes installed by the switchdev for its interfaces
+	  (MAC address of each interface, broadcast and joined multicast groups).
+
+config NET_SWITCHDEV_POST_INIT_PRIORITY
+	int "Priority bringing the switchdev interfaces up"
+	default 99
+	range 0 99
+	help
+	  Interfaces whose device is initialized after the network stack are
+	  brought up at this priority.
+
+config NET_SWITCHDEV_SHELL
+	bool "Switchdev shell commands"
+	default y
+	depends on SHELL
+	help
+	  Add the "switchdev" shell commands to list, add and remove static routes.
+
+module = NET_SWITCHDEV
+module-dep = NET_LOG
+module-str = Log level for switchdev
+module-help = Enables switchdev code to output debug messages.
+source "subsys/net/Kconfig.template.log_config.net"
+
+endif # NET_SWITCHDEV

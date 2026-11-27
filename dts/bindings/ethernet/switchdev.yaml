@@ -1,0 +1,53 @@
+# Copyright (c) 2026 Analog Devices, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Switchdev: an Ethernet switch controlled by the host, to be included by the binding of the
+  switch.
+
+  Each child node is a network interface. A child with a reg is the interface of a port, reg
+  being the port index: bit reg of a port map, at most CONFIG_NET_SWITCHDEV_PORT_MAX_COUNT - 1.
+  A child with a ports property is the bridge interface: it groups the listed ports under one
+  MAC address and one IP configuration. The switch hardware forwards the frames between the
+  ports, there is no software forwarding.
+
+  The node needs #address-cells = <1> and #size-cells = <0>. Example:
+
+    switch {
+      compatible = "vendor,switch";
+      #address-cells = <1>;
+      #size-cells = <0>;
+
+      sw_p0: port@0 {
+        reg = <0>;
+      };
+
+      sw_p1: port@1 {
+        reg = <1>;
+      };
+
+      bridge {
+        ports = <&sw_p0 &sw_p1>;
+        set-default;
+      };
+    };
+
+child-binding:
+  description: Switchdev port or bridge network interface
+  include: ethernet-mac-address.yaml
+
+  properties:
+    reg:
+      type: array
+      description: Index of the port, bit of the port maps
+
+    ports:
+      type: phandles
+      dependency-mode: child-ignore
+      description: |
+        Makes the node the bridge interface and lists the port nodes it groups. The host frames
+        received on these ports are given to the bridge interface instead of the port interface.
+
+    set-default:
+      type: boolean
+      description: Set the interface as the default network interface

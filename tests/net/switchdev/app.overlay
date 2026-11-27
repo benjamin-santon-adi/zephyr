@@ -1,0 +1,27 @@
+/ {
+	fake_switch: fake-switch {
+		compatible = "vnd,switchdev";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		sw_p0: port@0 {
+			reg = <0>;
+			local-mac-address = [02 00 00 00 00 10];
+		};
+
+		sw_p1: port@1 {
+			reg = <1>;
+			local-mac-address = [02 00 00 00 00 11];
+		};
+
+		sw_p2: port@2 {
+			reg = <2>;
+			local-mac-address = [02 00 00 00 00 12];
+		};
+
+		bridge {
+			ports = <&sw_p1 &sw_p2>;
+			local-mac-address = [02 00 00 00 00 20];
+		};
+	};
+};

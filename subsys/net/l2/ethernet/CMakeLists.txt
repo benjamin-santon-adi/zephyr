@@ -57,4 +57,8 @@ if(CONFIG_NET_ETHERNET_BRIDGE)
   add_subdirectory(bridge)
 endif()
 
+if(CONFIG_NET_SWITCHDEV)
+  add_subdirectory(switchdev)
+endif()
+
 endif()

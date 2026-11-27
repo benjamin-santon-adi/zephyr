@@ -145,6 +145,7 @@ source "subsys/net/l2/ethernet/dsa/Kconfig"
 source "subsys/net/l2/ethernet/gptp/Kconfig"
 source "subsys/net/l2/ethernet/lldp/Kconfig"
 source "subsys/net/l2/ethernet/bridge/Kconfig"
+source "subsys/net/l2/ethernet/switchdev/Kconfig"
 
 config NET_ETHERNET_FORWARD_UNRECOGNISED_ETHERTYPE
 	bool "Forward unrecognized EtherType frames further into net stack"

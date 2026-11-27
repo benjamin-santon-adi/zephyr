@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: Fake switchdev
+
+compatible: "vnd,switchdev"
+
+include: [base.yaml, switchdev.yaml]

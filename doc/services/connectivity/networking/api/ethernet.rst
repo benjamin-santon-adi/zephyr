@@ -13,6 +13,7 @@ Ethernet
    mac_config.rst
    vlan.rst
    ethernet_bridge.rst
+   switchdev.rst
    lldp.rst
    8021Qav.rst
 
@@ -34,6 +35,7 @@ Zephyr supports following Ethernet features:
 * :ref:`MAC address configuration <mac_address_config>`
 * :ref:`Virtual LANs <vlan_interface>`
 * :ref:`Bridging and the Rapid Spanning Tree Protocol <ethernet_bridge_interface>`
+* :ref:`Switchdev, switches forwarding in hardware <switchdev_interface>`
 * :ref:`Priority queues <traffic-class-support>`
 * :ref:`IEEE 802.1AS (gPTP) <gptp_interface>`
 * :ref:`IEEE 802.1Qav (credit based shaping) <8021Qav>`
