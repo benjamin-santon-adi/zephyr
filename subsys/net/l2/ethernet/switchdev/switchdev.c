@@ -558,7 +558,11 @@ static void switchdev_if_iface_init(struct net_if *iface)
 
 	if (IS_ENABLED(CONFIG_NET_INTERFACE_NAME)) {
 		if (sw->port == SWITCHDEV_BRIDGE_PORT) {
-			snprintk(name, sizeof(name), "swbr%u", bridge_idx++);
+			if (bridge_idx++ == 0U) {
+				snprintk(name, sizeof(name), "host");
+			} else {
+				snprintk(name, sizeof(name), "host%u", bridge_idx - 1U);
+			}
 		} else {
 			snprintk(name, sizeof(name), "swp%u", port_idx++);
 		}

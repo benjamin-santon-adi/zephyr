@@ -299,6 +299,7 @@ int switchdev_iface_port(struct net_if *iface);
  */
 uint32_t switchdev_iface_portmap(struct net_if *iface);
 
+
 /**
  * @brief Interface that receives the frames of a port
  *
@@ -312,6 +313,7 @@ uint32_t switchdev_iface_portmap(struct net_if *iface);
  * @return Network interface, NULL if the port has none
  */
 struct net_if *switchdev_rx_iface(const struct device *dev, int port);
+
 
 /** @} */
 
