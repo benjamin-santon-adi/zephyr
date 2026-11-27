@@ -24,8 +24,6 @@ LOG_MODULE_REGISTER(net_switchdev, CONFIG_NET_SWITCHDEV_LOG_LEVEL);
 #define INTERFACE_NAME_LEN 10
 #endif
 
-static const uint8_t mac_broadcast[NET_ETH_ADDR_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-
 static inline const struct switchdev_driver_api *sw_api(const struct switchdev_ctx *ctx)
 {
 	return ctx->api;
@@ -46,12 +44,10 @@ static struct switchdev_ctx *switchdev_ctx_get(const struct device *dev)
 /* Static routes                                                             */
 /* ------------------------------------------------------------------------- */
 
-/* Returns the slot index or a negative errno. An internal route is shared by
- * the interfaces needing it (joined multicast group), the driver route is
- * removed with the last user.
+/* Returns the slot index or a negative errno. The routes of the interfaces of the switchdev (its
+ * MAC addresses, broadcast, multicast groups) are created by the driver itself.
  */
-static int route_add(struct switchdev_ctx *ctx, const uint8_t *mac, uint32_t portmap, bool receive,
-		     bool internal)
+static int route_add(struct switchdev_ctx *ctx, const uint8_t *mac, uint32_t portmap, bool receive)
 {
 	int free_slot = -1;
 	int ret;
@@ -76,12 +72,7 @@ static int route_add(struct switchdev_ctx *ctx, const uint8_t *mac, uint32_t por
 			continue;
 		}
 
-		if (internal && r->internal && r->portmap == portmap && r->receive == receive) {
-			r->refs++;
-			ret = i;
-		} else {
-			ret = -EEXIST;
-		}
+		ret = -EEXIST;
 		goto out;
 	}
 
@@ -98,9 +89,7 @@ static int route_add(struct switchdev_ctx *ctx, const uint8_t *mac, uint32_t por
 
 	ctx->routes[free_slot] = (struct switchdev_route_slot){
 		.used = true,
-		.internal = internal,
 		.receive = receive,
-		.refs = 1,
 		.portmap = portmap,
 	};
 	memcpy(ctx->routes[free_slot].mac, mac, NET_ETH_ADDR_LEN);
@@ -119,30 +108,10 @@ static void route_del_slot(struct switchdev_ctx *ctx, int slot)
 {
 	struct switchdev_route_slot *r = &ctx->routes[slot];
 
-	if (r->internal && r->refs > 1) {
-		r->refs--;
-		return;
-	}
-
 	if (sw_api(ctx)->route_del(ctx->dev, r->mac) < 0) {
 		LOG_WRN("%s: route %d removal failed", ctx->dev->name, slot);
 	}
 	r->used = false;
-}
-
-static void route_del_internal(struct switchdev_ctx *ctx, const uint8_t *mac)
-{
-	k_mutex_lock(&ctx->lock, K_FOREVER);
-
-	ARRAY_FOR_EACH(ctx->routes, i) {
-		if (ctx->routes[i].used && ctx->routes[i].internal &&
-		    memcmp(ctx->routes[i].mac, mac, NET_ETH_ADDR_LEN) == 0) {
-			route_del_slot(ctx, i);
-			break;
-		}
-	}
-
-	k_mutex_unlock(&ctx->lock);
 }
 
 int switchdev_route_add(const struct device *dev, const uint8_t *mac, uint32_t portmap,
@@ -155,7 +124,7 @@ int switchdev_route_add(const struct device *dev, const uint8_t *mac, uint32_t p
 		return -EINVAL;
 	}
 
-	ret = route_add(ctx, mac, portmap, receive, false);
+	ret = route_add(ctx, mac, portmap, receive);
 	if (ret < 0) {
 		return ret;
 	}
@@ -179,8 +148,6 @@ int switchdev_route_remove(const struct device *dev, uint32_t index)
 	k_mutex_lock(&ctx->lock, K_FOREVER);
 	if (!ctx->routes[index].used) {
 		ret = -ENOENT;
-	} else if (ctx->routes[index].internal) {
-		ret = -EPERM;
 	} else {
 		route_del_slot(ctx, index);
 	}
@@ -199,7 +166,7 @@ int switchdev_route_clear(const struct device *dev)
 
 	k_mutex_lock(&ctx->lock, K_FOREVER);
 	ARRAY_FOR_EACH(ctx->routes, i) {
-		if (ctx->routes[i].used && !ctx->routes[i].internal) {
+		if (ctx->routes[i].used) {
 			route_del_slot(ctx, i);
 		}
 	}
@@ -224,7 +191,6 @@ int switchdev_route_get(const struct device *dev, uint32_t index, struct switchd
 		memcpy(route->mac, ctx->routes[index].mac, sizeof(route->mac));
 		route->portmap = ctx->routes[index].portmap;
 		route->receive = ctx->routes[index].receive;
-		route->internal = ctx->routes[index].internal;
 	}
 	k_mutex_unlock(&ctx->lock);
 
@@ -262,7 +228,7 @@ struct net_if *switchdev_rx_iface(const struct device *dev, int port)
 	}
 
 	/* The bridge interface takes the host frames of the ports it groups */
-	if (ctx->bridge_iface != NULL && (ctx->bridge_ports & BIT(port)) != 0U) {
+	if (ctx->bridge_iface != NULL && (ctx->host_ports & BIT(port)) != 0U) {
 		return ctx->bridge_iface;
 	}
 
@@ -279,7 +245,7 @@ static void bridge_carrier_update(struct switchdev_ctx *ctx)
 	}
 
 	ARRAY_FOR_EACH(ctx->port_iface, port) {
-		if ((ctx->bridge_ports & BIT(port)) != 0U && ctx->port_iface[port] != NULL &&
+		if ((ctx->host_ports & BIT(port)) != 0U && ctx->port_iface[port] != NULL &&
 		    net_if_is_carrier_ok(ctx->port_iface[port])) {
 			up = true;
 		}
@@ -341,12 +307,12 @@ static struct switchdev_if *ctx_if_get(struct switchdev_ctx *ctx, struct net_if 
  */
 static bool if_grouped(const struct switchdev_ctx *ctx, const struct switchdev_if *sw)
 {
-	if (sw->port == SWITCHDEV_BRIDGE_PORT) {
+	if (sw->port == SWITCHDEV_HOST_PORT) {
 		return false;
 	}
 
 	for (int i = 0; i < ctx->if_count; i++) {
-		if (ctx->ifs[i].port == SWITCHDEV_BRIDGE_PORT &&
+		if (ctx->ifs[i].port == SWITCHDEV_HOST_PORT &&
 		    (ctx->ifs[i].portmap & BIT(sw->port)) != 0U) {
 			return true;
 		}
@@ -359,6 +325,21 @@ static bool if_grouped(const struct switchdev_ctx *ctx, const struct switchdev_i
 static struct switchdev_if *iface_get(struct net_if *iface)
 {
 	return ctx_if_get(switchdev_ctx_get(net_if_get_device(iface)), iface);
+}
+
+bool switchdev_iface_is_host(struct net_if *iface)
+{
+	struct switchdev_ctx *ctx = switchdev_ctx_get(net_if_get_device(iface));
+	struct switchdev_if *sw = ctx_if_get(ctx, iface);
+
+	return sw != NULL && !if_grouped(ctx, sw);
+}
+
+uint32_t switchdev_port_mask(const struct device *dev)
+{
+	struct switchdev_ctx *ctx = switchdev_ctx_get(dev);
+
+	return ctx != NULL ? ctx->port_mask : 0U;
 }
 
 int switchdev_iface_port(struct net_if *iface)
@@ -403,22 +384,27 @@ static enum ethernet_hw_caps switchdev_if_get_capabilities(const struct device *
 	return caps;
 }
 
-/* The driver follows the MAC address of the interfaces, ignored if it does not need it */
-static void driver_set_mac(struct switchdev_ctx *ctx, struct net_if *iface, const uint8_t *mac)
+/* The driver follows the MAC address of the interfaces: it programs its port and creates the
+ * route of the host to the address. Ignored if it does not need it.
+ */
+static int driver_set_mac(struct switchdev_ctx *ctx, struct net_if *iface, const uint8_t *mac)
 {
 	const struct ethernet_driver_api *eth = sw_eth(ctx);
 	struct ethernet_config config = {0};
 	int ret;
 
 	if (eth->set_config == NULL) {
-		return;
+		return 0;
 	}
 
 	memcpy(config.mac_address.addr, mac, NET_ETH_ADDR_LEN);
 	ret = eth->set_config(ctx->dev, iface, ETHERNET_CONFIG_TYPE_MAC_ADDRESS, &config);
 	if (ret < 0 && ret != -ENOTSUP) {
-		LOG_WRN("%s: MAC address not set (%d)", ctx->dev->name, ret);
+		LOG_ERR("%s: MAC address not set (%d)", ctx->dev->name, ret);
+		return ret;
 	}
+
+	return 0;
 }
 
 static int switchdev_if_set_config(const struct device *dev, struct net_if *iface,
@@ -438,31 +424,19 @@ static int switchdev_if_set_config(const struct device *dev, struct net_if *ifac
 
 	switch (type) {
 	case ETHERNET_CONFIG_TYPE_MAC_ADDRESS:
-		/* Install the new address first, the old one stays if it fails */
-		if (!if_grouped(ctx, sw)) {
-			ret = route_add(ctx, config->mac_address.addr, 0, true, true);
-			if (ret < 0) {
-				return ret;
-			}
-			route_del_internal(ctx, sw->mac);
+		/* The driver programs it first, the old address stays if it fails */
+		ret = driver_set_mac(ctx, iface, config->mac_address.addr);
+		if (ret < 0) {
+			return ret;
 		}
-
-		driver_set_mac(ctx, iface, config->mac_address.addr);
 
 		memcpy(sw->mac, config->mac_address.addr, sizeof(sw->mac));
 		return net_if_set_link_addr(iface, sw->mac, sizeof(sw->mac), NET_LINK_ETHERNET);
 
-	case ETHERNET_CONFIG_TYPE_FILTER:
-		/* Multicast group of the IP stack: forwarded to all ports, received by the host */
-		if (config->filter.set) {
-			ret = route_add(ctx, config->filter.mac_address.addr, ctx->port_mask, true,
-					true);
-			return ret < 0 ? ret : 0;
-		}
-		route_del_internal(ctx, config->filter.mac_address.addr);
-		return 0;
-
 	default:
+		/* The multicast groups of the IP stack (ETHERNET_CONFIG_TYPE_FILTER) are for the
+		 * driver, which creates their routes.
+		 */
 		return eth->set_config != NULL ? eth->set_config(dev, iface, type, config)
 					       : -ENOTSUP;
 	}
@@ -527,7 +501,7 @@ static void if_mac_load(struct switchdev_if *sw)
  * is disabled on their interfaces. Called after each interface init, as the bridge and the ports
  * can be initialized in any order, always before the interfaces are up.
  */
-static void bridge_ports_disable_ip(struct switchdev_ctx *ctx)
+static void host_ports_disable_ip(struct switchdev_ctx *ctx)
 {
 	if (ctx->bridge_iface == NULL) {
 		return;
@@ -536,7 +510,7 @@ static void bridge_ports_disable_ip(struct switchdev_ctx *ctx)
 	ARRAY_FOR_EACH(ctx->port_iface, port) {
 		struct net_if *iface = ctx->port_iface[port];
 
-		if (iface == NULL || (ctx->bridge_ports & BIT(port)) == 0U) {
+		if (iface == NULL || (ctx->host_ports & BIT(port)) == 0U) {
 			continue;
 		}
 
@@ -557,7 +531,7 @@ static void switchdev_if_iface_init(struct net_if *iface)
 	}
 
 	if (IS_ENABLED(CONFIG_NET_INTERFACE_NAME)) {
-		if (sw->port == SWITCHDEV_BRIDGE_PORT) {
+		if (sw->port == SWITCHDEV_HOST_PORT) {
 			if (bridge_idx++ == 0U) {
 				snprintk(name, sizeof(name), "host");
 			} else {
@@ -576,24 +550,24 @@ static void switchdev_if_iface_init(struct net_if *iface)
 	/* The carrier follows the link of the port(s) */
 	net_if_carrier_off(iface);
 
-	if (sw->port != SWITCHDEV_BRIDGE_PORT && sw->port >= SWITCHDEV_PORT_MAX_COUNT) {
+	if (sw->port != SWITCHDEV_HOST_PORT && sw->port >= SWITCHDEV_PORT_MAX_COUNT) {
 		return;
 	}
 
-	if (sw->port == SWITCHDEV_BRIDGE_PORT) {
+	if (sw->port == SWITCHDEV_HOST_PORT) {
 		ctx->bridge_iface = iface;
-		ctx->bridge_ports = sw->portmap;
+		ctx->host_ports = sw->portmap;
 	} else {
 		ctx->port_iface[sw->port] = iface;
 	}
 
-	bridge_ports_disable_ip(ctx);
+	host_ports_disable_ip(ctx);
 
 	/* Ports that have a carrier already */
 	bridge_carrier_update(ctx);
 }
 
-/* Device init: the driver first, then the routes and the MAC addresses of the interfaces */
+/* Device init: the driver first, then the MAC addresses of the interfaces */
 int switchdev_init(const struct device *dev)
 {
 	struct switchdev_ctx *ctx = switchdev_ctx_get(dev);
@@ -610,17 +584,10 @@ int switchdev_init(const struct device *dev)
 		}
 	}
 
-	/* Forwarded to every port and received by the host */
-	ret = route_add(ctx, mac_broadcast, ctx->port_mask, true, true);
-	if (ret < 0) {
-		LOG_ERR("%s: broadcast route failed (%d)", dev->name, ret);
-		return ret;
-	}
-
 	for (int i = 0; i < ctx->if_count; i++) {
 		struct switchdev_if *sw = &ctx->ifs[i];
 
-		if (sw->port != SWITCHDEV_BRIDGE_PORT && sw->port >= SWITCHDEV_PORT_MAX_COUNT) {
+		if (sw->port != SWITCHDEV_HOST_PORT && sw->port >= SWITCHDEV_PORT_MAX_COUNT) {
 			LOG_ERR("%s: port %d above CONFIG_NET_SWITCHDEV_PORT_MAX_COUNT", dev->name,
 				sw->port);
 			return -EINVAL;
@@ -628,26 +595,20 @@ int switchdev_init(const struct device *dev)
 
 		if_mac_load(sw);
 
-		/* The host receives the frames sent to the address of the interface */
-		ret = if_grouped(ctx, sw) ? 0 : route_add(ctx, sw->mac, 0, true, true);
-		if (ret < 0) {
-			LOG_ERR("%s: host route of %s %d failed (%d)", dev->name,
-				sw->port == SWITCHDEV_BRIDGE_PORT ? "bridge" : "port", sw->port,
-				ret);
-			return ret;
-		}
-
-		if (sw->port == SWITCHDEV_BRIDGE_PORT && sw_api(ctx)->bridge_join != NULL) {
+		if (sw->port == SWITCHDEV_HOST_PORT && sw_api(ctx)->bridge_join != NULL) {
 			ret = sw_api(ctx)->bridge_join(dev, sw->portmap);
 			if (ret < 0) {
 				return ret;
 			}
 		}
 
-		driver_set_mac(ctx, sw->iface, sw->mac);
+		ret = driver_set_mac(ctx, sw->iface, sw->mac);
+		if (ret < 0) {
+			return ret;
+		}
 
 		LOG_INF("%s: %s ready", dev->name,
-			sw->port == SWITCHDEV_BRIDGE_PORT ? "bridge" : "port");
+			sw->port == SWITCHDEV_HOST_PORT ? "bridge" : "port");
 	}
 
 	return 0;

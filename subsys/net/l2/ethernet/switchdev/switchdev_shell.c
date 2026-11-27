@@ -100,10 +100,9 @@ static int cmd_route_list(const struct shell *sh, size_t argc, char **argv)
 			break;
 		}
 		if (ret == 0) {
-			shell_print(sh, "%2u: %02x:%02x:%02x:%02x:%02x:%02x portmap 0x%x receive %d%s",
+			shell_print(sh, "%2u: %02x:%02x:%02x:%02x:%02x:%02x portmap 0x%x receive %d",
 				    i, route.mac[0], route.mac[1], route.mac[2], route.mac[3],
-				    route.mac[4], route.mac[5], route.portmap, route.receive,
-				    route.internal ? " (switchdev)" : "");
+				    route.mac[4], route.mac[5], route.portmap, route.receive);
 		}
 	}
 

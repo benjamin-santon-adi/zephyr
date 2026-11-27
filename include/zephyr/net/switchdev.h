@@ -49,7 +49,7 @@ extern "C" {
 #define SWITCHDEV_PORT(n) BIT(n)
 
 /** Port index of the bridge interface, it is not a physical port */
-#define SWITCHDEV_BRIDGE_PORT (-1)
+#define SWITCHDEV_HOST_PORT (-1)
 
 /** A static route */
 struct switchdev_route {
@@ -59,8 +59,6 @@ struct switchdev_route {
 	uint32_t portmap;
 	/** The frame is also delivered to the host */
 	bool receive;
-	/** The route is installed by the switchdev for its interfaces, it can't be removed */
-	bool internal;
 };
 
 /**
@@ -83,8 +81,11 @@ struct switchdev_driver_api {
 	 *   link of its port with net_eth_carrier_set(), and then on every link change. The
 	 *   carrier of the bridge interface follows the ports it groups.
 	 * - @c get_capabilities adds the link speeds of the interface.
-	 * - @c set_config is called after the core handled ETHERNET_CONFIG_TYPE_MAC_ADDRESS, also
-	 *   at init, and for the types the core does not handle.
+	 * - @c set_config is called with ETHERNET_CONFIG_TYPE_MAC_ADDRESS, also at init, before the
+	 *   core uses the address, and for the types the core does not handle, such as the
+	 *   multicast groups ETHERNET_CONFIG_TYPE_FILTER. The driver creates the routes of the
+	 *   host: the MAC address of a host interface, see switchdev_iface_is_host(), the groups and
+	 *   the broadcast address, with no route of its own for the ports grouped by a bridge.
 	 * - The other callbacks are given the interface they are called for.
 	 */
 	struct ethernet_driver_api eth;
@@ -109,9 +110,7 @@ struct switchdev_driver_api {
 
 struct switchdev_route_slot {
 	bool used;
-	bool internal;
 	bool receive;
-	uint8_t refs;
 	uint32_t portmap;
 	uint8_t mac[NET_ETH_ADDR_LEN];
 };
@@ -121,7 +120,7 @@ struct switchdev_if {
 	struct net_if *iface;
 	struct net_eth_mac_config mcfg;
 	uint32_t portmap;    /* ports the interface sends on, bridge: the ports it groups */
-	int8_t port;         /* port index or SWITCHDEV_BRIDGE_PORT */
+	int8_t port;         /* port index or SWITCHDEV_HOST_PORT */
 	bool set_default;
 	bool mac_loaded;
 	uint8_t mac[NET_ETH_ADDR_LEN];
@@ -144,7 +143,7 @@ struct switchdev_ctx {
 	struct net_if *port_iface[SWITCHDEV_PORT_MAX_COUNT];
 	struct net_if *bridge_iface;
 	/* Ports grouped by the bridge interface */
-	uint32_t bridge_ports;
+	uint32_t host_ports;
 };
 
 int switchdev_init(const struct device *dev);
@@ -178,7 +177,7 @@ extern const struct ethernet_driver_api switchdev_eth_api;
 		.portmap = COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports),                           \
 			(DT_FOREACH_PROP_ELEM_SEP(node_id, ports, Z_SWITCHDEV_BRIDGE_MEMBER, (|))),\
 			(BIT(DT_REG_ADDR(node_id)))),                                              \
-		.port = COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports), (SWITCHDEV_BRIDGE_PORT),     \
+		.port = COND_CODE_1(DT_NODE_HAS_PROP(node_id, ports), (SWITCHDEV_HOST_PORT),     \
 				    (DT_REG_ADDR(node_id))),                                       \
 		.set_default = DT_PROP_OR(node_id, set_default, false),                            \
 	},
@@ -251,7 +250,6 @@ int switchdev_route_add(const struct device *dev, const uint8_t *mac, uint32_t p
  * @brief Remove a static route
  *
  * @retval -ENOENT No such route
- * @retval -EPERM The route is installed by the switchdev
  */
 int switchdev_route_remove(const struct device *dev, uint32_t index);
 
@@ -284,7 +282,7 @@ struct net_if *switchdev_bridge_get_iface(const struct device *dev);
  *
  * @param iface Network interface
  *
- * @return Port index, SWITCHDEV_BRIDGE_PORT for the bridge interface,
+ * @return Port index, SWITCHDEV_HOST_PORT for the bridge interface,
  *         -ENODEV if @p iface is not an interface of a switchdev
  */
 int switchdev_iface_port(struct net_if *iface);
@@ -298,6 +296,30 @@ int switchdev_iface_port(struct net_if *iface);
  *         0 if @p iface is not an interface of a switchdev
  */
 uint32_t switchdev_iface_portmap(struct net_if *iface);
+
+/**
+ * @brief Whether an interface of a switchdev is a host interface
+ *
+ * A host interface has an IP configuration: the bridge interface, and the port interfaces no
+ * bridge groups. The driver creates the routes of its MAC address and multicast groups so the
+ * host receives the frames, the ports grouped by a bridge have none.
+ *
+ * @param iface Network interface
+ *
+ * @return true for a host interface, false otherwise or if @p iface is not an interface of a
+ *         switchdev
+ */
+bool switchdev_iface_is_host(struct net_if *iface);
+
+/**
+ * @brief Ports of a switchdev
+ *
+ * @param dev Switchdev device
+ *
+ * @return Port map of the ports described in the devicetree, bit n is port n, 0 if @p dev is not
+ *         a switchdev
+ */
+uint32_t switchdev_port_mask(const struct device *dev);
 
 
 /**
