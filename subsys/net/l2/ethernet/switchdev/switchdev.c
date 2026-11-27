@@ -336,6 +336,25 @@ static struct switchdev_if *ctx_if_get(struct switchdev_ctx *ctx, struct net_if 
 	return NULL;
 }
 
+/* A port grouped by the bridge has no IP and receives nothing by itself: its host frames are
+ * received on the bridge interface, so its MAC address needs no host route.
+ */
+static bool if_grouped(const struct switchdev_ctx *ctx, const struct switchdev_if *sw)
+{
+	if (sw->port == SWITCHDEV_BRIDGE_PORT) {
+		return false;
+	}
+
+	for (int i = 0; i < ctx->if_count; i++) {
+		if (ctx->ifs[i].port == SWITCHDEV_BRIDGE_PORT &&
+		    (ctx->ifs[i].portmap & BIT(sw->port)) != 0U) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /* The interface of a switchdev, NULL if iface is not one */
 static struct switchdev_if *iface_get(struct net_if *iface)
 {
@@ -420,11 +439,13 @@ static int switchdev_if_set_config(const struct device *dev, struct net_if *ifac
 	switch (type) {
 	case ETHERNET_CONFIG_TYPE_MAC_ADDRESS:
 		/* Install the new address first, the old one stays if it fails */
-		ret = route_add(ctx, config->mac_address.addr, 0, true, true);
-		if (ret < 0) {
-			return ret;
+		if (!if_grouped(ctx, sw)) {
+			ret = route_add(ctx, config->mac_address.addr, 0, true, true);
+			if (ret < 0) {
+				return ret;
+			}
+			route_del_internal(ctx, sw->mac);
 		}
-		route_del_internal(ctx, sw->mac);
 
 		driver_set_mac(ctx, iface, config->mac_address.addr);
 
@@ -588,6 +609,7 @@ int switchdev_init(const struct device *dev)
 	/* Forwarded to every port and received by the host */
 	ret = route_add(ctx, mac_broadcast, ctx->port_mask, true, true);
 	if (ret < 0) {
+		LOG_ERR("%s: broadcast route failed (%d)", dev->name, ret);
 		return ret;
 	}
 
@@ -603,8 +625,11 @@ int switchdev_init(const struct device *dev)
 		if_mac_load(sw);
 
 		/* The host receives the frames sent to the address of the interface */
-		ret = route_add(ctx, sw->mac, 0, true, true);
+		ret = if_grouped(ctx, sw) ? 0 : route_add(ctx, sw->mac, 0, true, true);
 		if (ret < 0) {
+			LOG_ERR("%s: host route of %s %d failed (%d)", dev->name,
+				sw->port == SWITCHDEV_BRIDGE_PORT ? "bridge" : "port", sw->port,
+				ret);
 			return ret;
 		}
 
